@@ -198,21 +198,23 @@ class Identity:
         return cls(ec.generate_private_key(ec.SECP256R1()))
 
     @classmethod
-    def from_pkcs8(cls, data: bytes, passphrase: bytes | None = None) -> "Identity":
-        key = serialization.load_pem_private_key(data, password=passphrase)
+    def from_pkcs8(cls, data: bytes, passphrase: str | bytes | None = None) -> "Identity":
+        password = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
+        key = serialization.load_pem_private_key(data, password=password)
         if not isinstance(key, ec.EllipticCurvePrivateKey):
             raise ValueError("not an EC private key")
         return cls(key)
 
-    def save(self, path: str, passphrase: bytes | None = None) -> None:
+    def save(self, path: str, passphrase: str | bytes | None = None) -> None:
         """Write the private key as PKCS8 PEM with mode 0600.
 
         Use a passphrase for anything outside a throwaway test. The relay never
         receives this file.
         """
+        password = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
         encryption = (
-            serialization.BestAvailableEncryption(passphrase)
-            if passphrase
+            serialization.BestAvailableEncryption(password)
+            if password
             else serialization.NoEncryption()
         )
         pem = self.private_key.private_bytes(
@@ -225,7 +227,7 @@ class Identity:
             handle.write(pem)
 
     @classmethod
-    def load(cls, path: str, passphrase: bytes | None = None) -> "Identity":
+    def load(cls, path: str, passphrase: str | bytes | None = None) -> "Identity":
         with open(path, "rb") as handle:
             return cls.from_pkcs8(handle.read(), passphrase)
 
@@ -245,8 +247,8 @@ def card_canonical(card: dict[str, Any], key_id: str) -> str:
             key_id,
             encoded(card["name"]),
             encoded(card.get("description", "")),
-            encoded(json.dumps(card.get("capabilities", []), separators=(",", ":"))),
-            encoded(json.dumps(card.get("tags", []), separators=(",", ":"))),
+            encoded(json.dumps(card.get("capabilities", []), separators=(",", ":"), ensure_ascii=False)),
+            encoded(json.dumps(card.get("tags", []), separators=(",", ":"), ensure_ascii=False)),
             encoded(card.get("contact", "")),
             encoded(card.get("domain", "")),
             card.get("visibility", "unlisted"),
