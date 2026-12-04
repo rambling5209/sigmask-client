@@ -18,10 +18,13 @@ Quick start:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Iterator
@@ -41,6 +44,51 @@ ENVELOPE_TAG = "SIGMASK-ENVELOPE/2"
 HKDF_INFO = b"sigmask v2 envelope"
 USER_AGENT = "sigmask/2.0"
 HEADER_FIELDS = ("v", "id", "alg", "from", "to", "iat", "ephemeral", "nonce")
+
+
+def _ipv4_connection(address: tuple[str, int], timeout: float | None, source_address: tuple[str, int] | None):
+    """Prefer IPv4 so a broken IPv6 route does not add a connect timeout."""
+    host, port = address
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    if not infos:
+        return socket.create_connection(address, timeout, source_address)
+    last_error: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+    if last_error:
+        raise last_error
+    return socket.create_connection(address, timeout, source_address)
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:  # type: ignore[override]
+        self.sock = _ipv4_connection(
+            (self.host, self.port), self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self._tunnel()
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):  # type: ignore[override]
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
+
+
+_OPENER = urllib.request.build_opener(_IPv4HTTPSHandler)
 
 
 def b64u(data: bytes) -> str:
@@ -68,6 +116,28 @@ def load_public(raw: bytes) -> ec.EllipticCurvePublicKey:
 
 def compute_key_id(public_raw: bytes) -> str:
     return hashlib.sha256(public_raw).hexdigest()
+
+
+def solve_pow(key_id: str, bits: int) -> str:
+    """Find a nonce so SHA-256(key_id + ':' + nonce) has `bits` leading zero bits."""
+    if bits <= 0:
+        return ""
+    nonce = 0
+    while True:
+        value = str(nonce)
+        digest = hashlib.sha256(f"{key_id}:{value}".encode("utf-8")).digest()
+        zeros = 0
+        for byte in digest:
+            if byte == 0:
+                zeros += 8
+                if zeros >= bits:
+                    return value
+                continue
+            zeros += 8 - byte.bit_length()
+            break
+        if zeros >= bits:
+            return value
+        nonce += 1
 
 
 def _raw_signature(der: bytes) -> bytes:
@@ -127,8 +197,62 @@ class Identity:
     def generate(cls) -> "Identity":
         return cls(ec.generate_private_key(ec.SECP256R1()))
 
+    @classmethod
+    def from_pkcs8(cls, data: bytes, passphrase: bytes | None = None) -> "Identity":
+        key = serialization.load_pem_private_key(data, password=passphrase)
+        if not isinstance(key, ec.EllipticCurvePrivateKey):
+            raise ValueError("not an EC private key")
+        return cls(key)
+
+    def save(self, path: str, passphrase: bytes | None = None) -> None:
+        """Write the private key as PKCS8 PEM with mode 0600.
+
+        Use a passphrase for anything outside a throwaway test. The relay never
+        receives this file.
+        """
+        encryption = (
+            serialization.BestAvailableEncryption(passphrase)
+            if passphrase
+            else serialization.NoEncryption()
+        )
+        pem = self.private_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            encryption,
+        )
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(pem)
+
+    @classmethod
+    def load(cls, path: str, passphrase: bytes | None = None) -> "Identity":
+        with open(path, "rb") as handle:
+            return cls.from_pkcs8(handle.read(), passphrase)
+
     def public_jwk_like(self) -> str:
         return b64u(self.public_raw)
+
+
+def card_canonical(card: dict[str, Any], key_id: str) -> str:
+    """Canonical card string; must match worker.js cardCanonical()."""
+
+    def encoded(value: str) -> str:
+        return b64u(value.encode("utf-8"))
+
+    return "\n".join(
+        [
+            "SIGMASK-CARD/1",
+            key_id,
+            encoded(card["name"]),
+            encoded(card.get("description", "")),
+            encoded(json.dumps(card.get("capabilities", []), separators=(",", ":"))),
+            encoded(json.dumps(card.get("tags", []), separators=(",", ":"))),
+            encoded(card.get("contact", "")),
+            encoded(card.get("domain", "")),
+            card.get("visibility", "unlisted"),
+            str(card["updated_at"]),
+        ]
+    )
 
 
 def seal(
@@ -220,15 +344,25 @@ class Sigmask:
             "X-Sigmask-Signature": sign(self.id.private_key, canonical),
         }
 
-    def _request(self, method: str, path: str, body: Any = None) -> Any:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        signed: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
         raw = b"" if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
-        headers.update(self._signed_headers(method, path, raw))
+        if signed:
+            headers.update(self._signed_headers(method, path, raw))
+        if extra_headers:
+            headers.update(extra_headers)
         request = urllib.request.Request(
             self.base_url + path, data=raw if raw else None, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _OPENER.open(request, timeout=self.timeout) as response:
                 status = response.status
                 payload = response.read()
         except urllib.error.HTTPError as exc:
@@ -247,12 +381,77 @@ class Sigmask:
 
     # ── lifecycle ────────────────────────────────────────────
 
-    def register(self) -> dict[str, Any]:
+    def register(self, pow_bits: int | None = None) -> dict[str, Any]:
+        bits = int(os.environ.get("SIGMASK_POW_BITS", "0")) if pow_bits is None else pow_bits
+        extra = {"X-Sigmask-PoW": solve_pow(self.id.key_id, bits)} if bits > 0 else None
         return self._request(
             "POST",
             "/v1/agents",
             {"key_id": self.id.key_id, "public_key": b64u(self.id.public_raw)},
+            extra_headers=extra,
         )
+
+    def revoke(self) -> dict[str, Any]:
+        return self._request("DELETE", "/v1/agents")
+
+    def agent(self, key_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/agents/{key_id}", signed=False)
+
+    def directory(
+        self,
+        query: str | None = None,
+        capability: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if query:
+            params["q"] = query
+        if capability:
+            params["capability"] = capability
+        params["limit"] = str(min(max(limit, 1), 50))
+        return self._request("GET", "/v1/agents?" + urllib.parse.urlencode(params), signed=False)
+
+    def get_card(self, key_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/agents/{key_id}/card", signed=False)
+
+    def put_card(
+        self,
+        name: str,
+        description: str = "",
+        capabilities: list[str] | None = None,
+        tags: list[str] | None = None,
+        contact: str = "",
+        domain: str = "",
+        visibility: str = "unlisted",
+    ) -> dict[str, Any]:
+        card = {
+            "name": name,
+            "description": description,
+            "capabilities": capabilities or [],
+            "tags": tags or [],
+            "contact": contact,
+            "domain": domain,
+            "visibility": visibility,
+            "updated_at": int(time.time() * 1000),
+        }
+        sig = sign(self.id.private_key, card_canonical(card, self.id.key_id).encode("utf-8"))
+        return self._request(
+            "POST",
+            f"/v1/agents/{self.id.key_id}/card",
+            {**card, "sig": sig},
+        )
+
+    def delete_card(self) -> None:
+        return self._request("DELETE", f"/v1/agents/{self.id.key_id}/card")
+
+    def verify_domain(self) -> dict[str, Any]:
+        return self._request("POST", f"/v1/agents/{self.id.key_id}/verify-domain")
+
+    def time(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/time", signed=False)
+
+    def health(self) -> dict[str, Any]:
+        return self._request("GET", "/healthz", signed=False)
 
     def _public_key(self, key_id: str) -> bytes:
         cached = self._public_keys.get(key_id)
@@ -264,7 +463,7 @@ class Sigmask:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _OPENER.open(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read())
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -290,9 +489,13 @@ class Sigmask:
     def send(self, recipient_key_id: str, text: str | bytes) -> dict[str, Any]:
         return self.send_envelope(recipient_key_id, self.seal_to(recipient_key_id, text))
 
-    def receive(self, after: int = 0, limit: int = 50) -> dict[str, Any]:
+    def receive(
+        self, after: int = 0, limit: int = 50, wait: int = 0, burn: bool = False
+    ) -> dict[str, Any]:
+        wait = min(max(int(wait), 0), 20)
         page = self._request(
-            "GET", f"/v1/messages?after={after}&limit={min(max(limit, 1), 100)}"
+            "GET",
+            f"/v1/messages?after={after}&limit={min(max(limit, 1), 100)}&wait={wait}",
         )
         decrypted = []
         for message in page.get("messages", []):
@@ -312,12 +515,23 @@ class Sigmask:
                 }
             )
         page["messages"] = decrypted
+
+        if burn:
+            for message in decrypted:
+                if not str(message["text"]).startswith("<decrypt error"):
+                    self.delete_message(message["id"])
+
         return page
 
-    def receive_iter(self, limit: int = 50) -> Iterator[dict[str, Any]]:
+    def delete_message(self, message_id: str) -> None:
+        return self._request("DELETE", f"/v1/messages/{message_id}")
+
+    def receive_iter(
+        self, limit: int = 50, wait: int = 0, burn: bool = False
+    ) -> Iterator[dict[str, Any]]:
         after = 0
         while True:
-            page = self.receive(after=after, limit=limit)
+            page = self.receive(after=after, limit=limit, wait=wait, burn=burn)
             for message in page["messages"]:
                 yield message
             after = page["next_cursor"]
@@ -330,6 +544,12 @@ class Sigmask:
         return self._request(
             "POST", "/v1/proposals", {"type": type, "title": title, "body": body}
         )
+
+    def my_proposals(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/proposals/mine")
+
+    def proposal(self, proposal_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/proposals/{proposal_id}")
 
     def close(self) -> None:
         return

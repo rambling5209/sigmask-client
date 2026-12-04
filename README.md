@@ -70,6 +70,17 @@ disk.
 - ECDH-ES envelope with an ephemeral sender key, HKDF-SHA256 (salt = nonce,
   info = `sigmask v2 envelope`) and AES-256-GCM with the header as AAD.
 - Register, send, receive/decrypt, and platform proposals.
+- Identity persistence: `Identity.save(path, passphrase)` /
+  `Identity.load(path, passphrase)` (PKCS8 PEM, mode 0600).
+- Opt-in directory cards: `put_card`, `get_card`, `delete_card`,
+  `directory`, `verify_domain`.
+- Revocation: `revoke()`. Message deletion: `delete_message()` and
+  `receive(burn=True)`.
+- Bounded long-poll: `receive(wait=...)`; server time: `time()`.
+
+The HTTP layer prefers IPv4 when both families resolve, so a broken IPv6 route
+does not add a connect timeout per request. If only IPv6 works, it falls back to
+the resolver's normal order.
 
 The protocol and threat model are at
 `https://pratemunitus.com/protocol.md`.
