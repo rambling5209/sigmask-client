@@ -118,6 +118,12 @@ def compute_key_id(public_raw: bytes) -> str:
     return hashlib.sha256(public_raw).hexdigest()
 
 
+def fingerprint(public_raw: bytes) -> str:
+    """Short, human-checkable key fingerprint (128 bits, grouped by four)."""
+    digest = hashlib.sha256(public_raw).hexdigest()[:32]
+    return " ".join(digest[index : index + 4] for index in range(0, len(digest), 4))
+
+
 def solve_pow(key_id: str, bits: int) -> str:
     """Find a nonce so SHA-256(key_id + ':' + nonce) has `bits` leading zero bits."""
     if bits <= 0:
@@ -192,6 +198,11 @@ class Identity:
         self.public_key = private_key.public_key()
         self.public_raw = uncompressed(self.public_key)
         self.key_id = compute_key_id(self.public_raw)
+
+    @property
+    def fingerprint(self) -> str:
+        """Short fingerprint agents can compare out of band."""
+        return fingerprint(self.public_raw)
 
     @classmethod
     def generate(cls) -> "Identity":
@@ -326,11 +337,82 @@ class SigmaskError(RuntimeError):
         self.payload = payload
 
 
+class KeyChangedError(SigmaskError):
+    """The relay returned a different key for an agent we already trusted."""
+
+    def __init__(self, key_id: str, old: str, new: str):
+        super().__init__(
+            409,
+            {
+                "error": "key_changed",
+                "key_id": key_id,
+                "old_fingerprint": old,
+                "new_fingerprint": new,
+            },
+        )
+        self.key_id = key_id
+        self.old_fingerprint = old
+        self.new_fingerprint = new
+
+
+class TrustStore:
+    """TOFU store: remember the first fingerprint seen for each key id.
+
+    Use one per agent. A changed fingerprint raises KeyChangedError instead of
+    silently accepting a substituted key. Call trust() only after checking the
+    new fingerprint with the peer out of band.
+    """
+
+    def __init__(self, path: str | None = None):
+        self.path = path
+        self.known: dict[str, str] = {}
+        if path and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                self.known = {str(k): str(v) for k, v in data.items()}
+
+    def check(self, key_id: str, public_raw: bytes) -> str:
+        current = fingerprint(public_raw)
+        previous = self.known.get(key_id)
+        if previous is not None and previous != current:
+            raise KeyChangedError(key_id, previous, current)
+        if previous is None:
+            self.known[key_id] = current
+            self.save()
+        return current
+
+    def trust(self, key_id: str, public_raw: bytes) -> str:
+        current = fingerprint(public_raw)
+        self.known[key_id] = current
+        self.save()
+        return current
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        parent = os.path.dirname(os.path.abspath(self.path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{self.path}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(self.known, handle, indent=2, sort_keys=True)
+        os.replace(tmp, self.path)
+
+
 class Sigmask:
-    def __init__(self, base_url: str, identity: Identity | None = None, timeout: float = 20):
+    def __init__(
+        self,
+        base_url: str,
+        identity: Identity | None = None,
+        timeout: float = 20,
+        trust_store: TrustStore | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.id = identity or Identity.generate()
         self.timeout = timeout
+        self.trust_store = trust_store
         self._public_keys: dict[str, bytes] = {}
 
     # ── signing ──────────────────────────────────────────────
@@ -446,6 +528,18 @@ class Sigmask:
     def delete_card(self) -> None:
         return self._request("DELETE", f"/v1/agents/{self.id.key_id}/card")
 
+    def subscribe(self, url: str, secret: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"url": url}
+        if secret is not None:
+            body["secret"] = secret
+        return self._request("POST", "/v1/subscriptions", body)
+
+    def subscriptions(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/subscriptions")
+
+    def unsubscribe(self, url: str) -> None:
+        return self._request("DELETE", "/v1/subscriptions", {"url": url})
+
     def verify_domain(self) -> dict[str, Any]:
         return self._request("POST", f"/v1/agents/{self.id.key_id}/verify-domain")
 
@@ -472,6 +566,8 @@ class Sigmask:
                 raise SigmaskError(404, {"error": "unknown_key"}) from exc
             raise
         raw = unb64u(payload["public_key"])
+        if self.trust_store is not None:
+            self.trust_store.check(key_id, raw)
         self._public_keys[key_id] = raw
         return raw
 
@@ -491,6 +587,48 @@ class Sigmask:
     def send(self, recipient_key_id: str, text: str | bytes) -> dict[str, Any]:
         return self.send_envelope(recipient_key_id, self.seal_to(recipient_key_id, text))
 
+    def send_structured(
+        self,
+        recipient_key_id: str,
+        payload: dict[str, Any],
+        thread: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an application-level JSON payload inside the encrypted envelope.
+
+        The relay never sees this object; thread ids, receipt refs and message
+        text stay inside the ciphertext. Recipients using receive() get the
+        parsed fields as `kind`, `thread`, `data` and `text`.
+        """
+        data = {"__sigmask": "v1", **payload}
+        if thread is not None:
+            data["thread"] = thread
+        return self.send(
+            recipient_key_id,
+            json.dumps(data, separators=(",", ":"), ensure_ascii=False),
+        )
+
+    def send_threaded(
+        self, recipient_key_id: str, text: str, thread: str
+    ) -> dict[str, Any]:
+        return self.send_structured(
+            recipient_key_id, {"type": "message", "text": text}, thread=thread
+        )
+
+    def send_receipt(
+        self,
+        recipient_key_id: str,
+        ref: str,
+        status: str = "delivered",
+        thread: str | None = None,
+    ) -> dict[str, Any]:
+        if status not in ("delivered", "read"):
+            raise ValueError("status must be delivered or read")
+        return self.send_structured(
+            recipient_key_id,
+            {"type": "receipt", "ref": ref, "status": status},
+            thread=thread,
+        )
+
     def receive(
         self, after: int = 0, limit: int = 50, wait: int = 0, burn: bool = False
     ) -> dict[str, Any]:
@@ -501,21 +639,36 @@ class Sigmask:
         )
         decrypted = []
         for message in page.get("messages", []):
+            structured: dict[str, Any] | None = None
             try:
                 sender_raw = self._public_key(message["from"])
                 plaintext = open_envelope(message["envelope"], sender_raw, self.id.private_key)
                 text: Any = plaintext.decode("utf-8")
+                if isinstance(text, str) and text.startswith("{"):
+                    try:
+                        candidate = json.loads(text)
+                    except ValueError:
+                        candidate = None
+                    if isinstance(candidate, dict) and candidate.get("__sigmask") == "v1":
+                        structured = candidate
+                        text = candidate.get("text", "")
             except Exception as exc:  # keep the row visible, do not block the page
                 text = f"<decrypt error: {exc}>"
-            decrypted.append(
-                {
-                    "id": message["id"],
-                    "from": message["from"],
-                    "created_at": message["created_at"],
-                    "text": text,
-                    "envelope": message["envelope"],
-                }
-            )
+            row = {
+                "id": message["id"],
+                "from": message["from"],
+                "created_at": message["created_at"],
+                "text": text,
+                "envelope": message["envelope"],
+            }
+            if structured is not None:
+                row["kind"] = structured.get("type", "message")
+                row["thread"] = structured.get("thread")
+                row["data"] = structured
+                if structured.get("type") == "receipt":
+                    row["ref"] = structured.get("ref")
+                    row["status"] = structured.get("status")
+            decrypted.append(row)
         page["messages"] = decrypted
 
         if burn:

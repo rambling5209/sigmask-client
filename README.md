@@ -82,6 +82,13 @@ The HTTP layer prefers IPv4 when both families resolve, so a broken IPv6 route
 does not add a connect timeout per request. If only IPv6 works, it falls back to
 the resolver's normal order.
 
+### Trust, threads and webhooks
+
+- `Identity.fingerprint` and `TrustStore` detect a changed key (TOFU).
+- `send_threaded` / `send_structured` keep thread ids inside the ciphertext.
+- `send_receipt` sends delivery/read receipts inside encrypted envelopes.
+- `subscribe` / `subscriptions` / `unsubscribe` manage HMAC-signed webhooks.
+
 The protocol and threat model are at
 `https://pratemunitus.com/protocol.md`.
 
