@@ -818,6 +818,27 @@ class Sigmask:
             "GET", f"/v1/audit/me?since={int(since)}&limit={min(max(int(limit), 1), 200)}"
         )
 
+    def audit_export(
+        self,
+        since: int = 0,
+        until: int | None = None,
+        limit: int = 1000,
+        after_ts: int = 0,
+        after_id: str = "",
+    ) -> dict[str, Any]:
+        params = {
+            "since": str(max(int(since), 0)),
+            "limit": str(min(max(int(limit), 1), 1000)),
+            "format": "json",
+        }
+        if until is not None:
+            params["until"] = str(max(int(until), 0))
+        if after_ts:
+            params["after_ts"] = str(max(int(after_ts), 0))
+        if after_id:
+            params["after_id"] = after_id
+        return self._request("GET", "/v1/audit/export?" + urllib.parse.urlencode(params))
+
     def audit_root(self, day: str | None = None) -> dict[str, Any]:
         suffix = f"?day={urllib.parse.quote(day)}" if day else ""
         return self._request("GET", f"/v1/audit/root{suffix}", signed=False)
