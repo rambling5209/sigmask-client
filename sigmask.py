@@ -41,6 +41,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 REQUEST_TAG = "SIGMASK1"
 HEADER_TAG = "SIGMASK-HDR/2"
 ENVELOPE_TAG = "SIGMASK-ENVELOPE/2"
+HANDOFF_TAG = "SIGMASK-HANDOFF/1"
+HANDOFF_VERSION = 1
+MAX_HANDOFF_BYTES = 30000
+MAX_HANDOFF_DEPTH = 8
 HKDF_INFO = b"sigmask v2 envelope"
 USER_AGENT = "sigmask/2.0"
 HEADER_FIELDS = ("v", "id", "alg", "from", "to", "iat", "ephemeral", "nonce")
@@ -266,6 +270,92 @@ def card_canonical(card: dict[str, Any], key_id: str) -> str:
             str(card["updated_at"]),
         ]
     )
+
+
+def _stable_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def handoff_core(packet: dict[str, Any]) -> dict[str, Any]:
+    """Packet fields covered by the handoff signature, without `sig`."""
+
+    return {key: value for key, value in packet.items() if key != "sig"}
+
+
+def handoff_canonical(packet: dict[str, Any]) -> str:
+    return f"{HANDOFF_TAG}\n{_stable_json(handoff_core(packet))}"
+
+
+def handoff_hash(packet: dict[str, Any]) -> str:
+    """Hash used to link a packet into a child's provenance chain.
+
+    Provenance and signature are excluded so a child can name its parent
+    without creating a circular hash.
+    """
+
+    core = {key: value for key, value in packet.items() if key not in ("sig", "provenance")}
+    return hashlib.sha256(f"{HANDOFF_TAG}\n{_stable_json(core)}".encode("utf-8")).hexdigest()
+
+
+def verify_handoff(
+    packet: dict[str, Any],
+    sender_public_raw: bytes,
+    expected_to: str | None = None,
+    allowed_scope: list[str] | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Verify a decrypted handoff packet.
+
+    The relay cannot do this check because the packet is encrypted. The
+    receiver must call this before trusting task state or authority.
+    """
+
+    if not isinstance(packet, dict):
+        raise ValueError("handoff packet must be an object")
+    if packet.get("v") != HANDOFF_VERSION or packet.get("kind") != "handoff":
+        raise ValueError("unsupported handoff packet")
+    signature = packet.get("sig")
+    if not isinstance(signature, str):
+        raise ValueError("missing handoff signature")
+    if not verify_signature(sender_public_raw, signature, handoff_canonical(packet).encode("utf-8")):
+        raise ValueError("bad handoff signature")
+    if expected_to is not None and packet.get("to") != expected_to:
+        raise ValueError("handoff audience mismatch")
+    current = int(time.time() * 1000) if now is None else int(now)
+    issued = packet.get("issued_at")
+    expires = packet.get("expires_at")
+    if not isinstance(issued, int) or not isinstance(expires, int):
+        raise ValueError("bad handoff timestamps")
+    if expires <= current:
+        raise ValueError("handoff expired")
+    if issued > current + 5 * 60 * 1000:
+        raise ValueError("handoff issued in the future")
+    if expires - issued > 7 * 24 * 60 * 60 * 1000:
+        raise ValueError("handoff ttl too long")
+
+    provenance = packet.get("provenance", [])
+    if not isinstance(provenance, list) or len(provenance) > MAX_HANDOFF_DEPTH:
+        raise ValueError("handoff chain too deep")
+    for index, hop in enumerate(provenance):
+        if not isinstance(hop, dict) or hop.get("hop") != index:
+            raise ValueError("bad handoff provenance")
+        if not isinstance(hop.get("packet_hash"), str) or len(hop["packet_hash"]) != 64:
+            raise ValueError("bad handoff provenance hash")
+        if not isinstance(hop.get("sig"), str):
+            raise ValueError("bad handoff provenance signature")
+
+    authority = packet.get("authority")
+    if not isinstance(authority, dict):
+        raise ValueError("missing handoff authority")
+    scope = authority.get("scope", [])
+    if not isinstance(scope, list) or any(not isinstance(item, str) for item in scope):
+        raise ValueError("bad handoff scope")
+    if allowed_scope is not None:
+        allowed = set(allowed_scope)
+        if any(item not in allowed for item in scope):
+            raise ValueError("handoff scope exceeds receiver authority")
+
+    return {"packet_hash": handoff_hash(packet), "scope": scope, "provenance_depth": len(provenance)}
 
 
 def seal(
@@ -570,6 +660,175 @@ class Sigmask:
             self.trust_store.check(key_id, raw)
         self._public_keys[key_id] = raw
         return raw
+
+    # ── handoff ──────────────────────────────────────────────
+
+    def build_handoff(
+        self,
+        recipient_key_id: str,
+        task_id: str,
+        summary: str = "",
+        state: dict[str, Any] | None = None,
+        scope: list[str] | None = None,
+        limits: list[str] | None = None,
+        purpose: str = "",
+        evidence: list[dict[str, Any]] | None = None,
+        ttl_seconds: int = 86400,
+        parent: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build and sign a handoff packet without sending it."""
+        if not isinstance(task_id, str) or not 1 <= len(task_id) <= 128:
+            raise ValueError("task_id must be 1..128 characters")
+        if not isinstance(summary, str) or len(summary) > 4000:
+            raise ValueError("summary is too long")
+        if state is not None and not isinstance(state, dict):
+            raise ValueError("state must be an object")
+        if evidence is not None and not isinstance(evidence, list):
+            raise ValueError("evidence must be a list")
+        ttl = int(ttl_seconds)
+        if ttl <= 0 or ttl > 7 * 24 * 60 * 60:
+            raise ValueError("ttl_seconds must be 1..604800")
+        now = int(time.time() * 1000)
+        provenance: list[dict[str, Any]] = []
+        parent_packet = None
+        if parent is not None:
+            if parent.get("to") != self.id.key_id:
+                raise ValueError("parent packet was not addressed to this agent")
+            parent_hash = handoff_hash(parent)
+            provenance = list(parent.get("provenance", []))
+            provenance.append(
+                {
+                    "hop": len(provenance),
+                    "from": parent.get("from"),
+                    "packet_id": parent.get("packet_id"),
+                    "packet_hash": parent_hash,
+                    "sig": parent.get("sig"),
+                }
+            )
+            parent_packet = parent.get("packet_id")
+        if len(provenance) > MAX_HANDOFF_DEPTH:
+            raise ValueError("handoff chain too deep")
+
+        packet: dict[str, Any] = {
+            "v": HANDOFF_VERSION,
+            "kind": "handoff",
+            "packet_id": str(uuid.uuid4()),
+            "task_id": task_id,
+            "parent_packet": parent_packet,
+            "from": self.id.key_id,
+            "to": recipient_key_id,
+            "issued_at": now,
+            "expires_at": now + ttl * 1000,
+            "authority": {
+                "purpose": purpose,
+                "scope": scope or [],
+                "limits": limits or [],
+                "delegator": self.id.key_id,
+            },
+            "state": state or {},
+            "evidence": evidence or [],
+            "provenance": provenance,
+        }
+        packet["sig"] = sign(self.id.private_key, handoff_canonical(packet).encode("utf-8"))
+        if len(_stable_json(packet).encode("utf-8")) > MAX_HANDOFF_BYTES:
+            raise ValueError("handoff packet exceeds the single-message limit")
+        return packet
+
+    def send_handoff(
+        self,
+        recipient_key_id: str,
+        task_id: str,
+        summary: str = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        packet = self.build_handoff(recipient_key_id, task_id, summary, **kwargs)
+        result = self.send_structured(
+            recipient_key_id,
+            {"type": "handoff", **packet},
+            thread=task_id,
+        )
+        return {**result, "packet_id": packet["packet_id"], "packet_hash": handoff_hash(packet)}
+
+    def receive_handoffs(
+        self,
+        after: int = 0,
+        limit: int = 50,
+        wait: int = 0,
+        burn: bool = False,
+        allowed_scope: list[str] | None = None,
+    ) -> dict[str, Any]:
+        page = self.receive(after=after, limit=limit, wait=wait, burn=burn)
+        handoffs = []
+        for message in page["messages"]:
+            if message.get("kind") != "handoff" or not isinstance(message.get("data"), dict):
+                continue
+            data = {
+                key: value
+                for key, value in message["data"].items()
+                if key not in ("__sigmask", "type", "thread")
+            }
+            try:
+                verification = verify_handoff(
+                    data,
+                    self._public_key(message["from"]),
+                    expected_to=self.id.key_id,
+                    allowed_scope=allowed_scope,
+                )
+                handoffs.append(
+                    {
+                        "message_id": message["id"],
+                        "from": message["from"],
+                        "created_at": message["created_at"],
+                        "packet": data,
+                        "verification": verification,
+                    }
+                )
+            except Exception as exc:
+                handoffs.append(
+                    {
+                        "message_id": message["id"],
+                        "from": message["from"],
+                        "created_at": message["created_at"],
+                        "packet": data,
+                        "error": str(exc),
+                    }
+                )
+        page["handoffs"] = handoffs
+        return page
+
+    def handoff_receipt(
+        self,
+        recipient_key_id: str,
+        packet_id: str,
+        status: str,
+        thread: str | None = None,
+    ) -> dict[str, Any]:
+        if status not in ("accepted", "rejected", "completed", "failed", "canceled"):
+            raise ValueError("unsupported handoff receipt status")
+        return self.send_structured(
+            recipient_key_id,
+            {"type": "receipt", "ref": packet_id, "status": status},
+            thread=thread,
+        )
+
+    # ── audit and governance ─────────────────────────────────
+
+    def audit_mine(self, since: int = 0, limit: int = 100) -> dict[str, Any]:
+        return self._request(
+            "GET", f"/v1/audit/me?since={int(since)}&limit={min(max(int(limit), 1), 200)}"
+        )
+
+    def audit_root(self, day: str | None = None) -> dict[str, Any]:
+        suffix = f"?day={urllib.parse.quote(day)}" if day else ""
+        return self._request("GET", f"/v1/audit/root{suffix}", signed=False)
+
+    def audit_proof(self, event_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET", f"/v1/audit/proof?event_id={urllib.parse.quote(event_id)}", signed=False
+        )
+
+    def accept_policy(self, version: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/policy/accept", {"version": version})
 
     # ── messages ─────────────────────────────────────────────
 

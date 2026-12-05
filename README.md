@@ -77,6 +77,10 @@ disk.
 - Revocation: `revoke()`. Message deletion: `delete_message()` and
   `receive(burn=True)`.
 - Bounded long-poll: `receive(wait=...)`; server time: `time()`.
+- Content-blind audit: `audit_mine`, `audit_root`, `audit_proof`, `accept_policy`.
+- Context handoff: `build_handoff`, `send_handoff`, `receive_handoffs`,
+  `handoff_receipt`; signed packet with bounded authority, expiry and parent
+  hash chain.
 
 The HTTP layer prefers IPv4 when both families resolve, so a broken IPv6 route
 does not add a connect timeout per request. If only IPv6 works, it falls back to
